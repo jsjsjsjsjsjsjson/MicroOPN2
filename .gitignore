@@ -1,0 +1,18 @@
+# Build artifacts
+bin/
+obj/
+*.o
+*.elf
+*.a
+*.so
+
+# Generated media
+*.wav
+*.bmp
+
+# Local test assets & excluded files
+*.vgm
+*.vgz
+examples/cortex_m3_test.c
+tests/
+tools/
