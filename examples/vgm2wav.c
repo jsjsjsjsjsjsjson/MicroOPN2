@@ -1,4 +1,4 @@
-// Renders a VGM file to a 16-bit stereo PCM WAV file.
+// Renders a VGM or 6502-driven PGM file to a 16-bit stereo PCM WAV file.
 // SPDX-License-Identifier: MIT
 
 #include <stdio.h>
@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include "micro_vgm.h"
+#include "micro_pgm.h"
 
 // Write a 44-byte RIFF/WAVE PCM header
 static void write_wav_header(FILE *f, uint32_t num_samples, uint32_t sample_rate) {
@@ -38,7 +39,7 @@ static void write_wav_header(FILE *f, uint32_t num_samples, uint32_t sample_rate
 }
 
 int main(int argc, char *argv[]) {
-    const char *vgm_filename = NULL;
+    const char *in_filename = NULL;
     const char *wav_filename = "output.wav";
     uint32_t render_seconds = 30;
     int pcm_interp = 0;
@@ -49,27 +50,27 @@ int main(int argc, char *argv[]) {
             pcm_interp = 1;
         } else {
             pos_idx++;
-            if (pos_idx == 1) vgm_filename = argv[i];
+            if (pos_idx == 1) in_filename = argv[i];
             else if (pos_idx == 2) wav_filename = argv[i];
             else if (pos_idx == 3) render_seconds = (uint32_t)atoi(argv[i]);
         }
     }
 
-    if (!vgm_filename) {
-        fprintf(stderr, "Usage: %s <input.vgm> [output.wav] [seconds] [-i|--interp]\n", argv[0]);
+    if (!in_filename) {
+        fprintf(stderr, "Usage: %s <input.vgm|input.pgm> [output.wav] [seconds] [-i|--interp]\n", argv[0]);
         return 1;
     }
 
     printf("=====================================================\n");
     printf(" MicroOPN - Lightweight All-Integer OPN2+PSG Engine  \n");
     printf("=====================================================\n");
-    printf("Input VGM : %s\n", vgm_filename);
+    printf("Input File: %s\n", in_filename);
     printf("Output WAV: %s\n", wav_filename);
     printf("PCM Interp: %s\n", pcm_interp ? "Enabled (Linear)" : "Disabled (Raw ZOH)");
 
-    FILE *f = fopen(vgm_filename, "rb");
+    FILE *f = fopen(in_filename, "rb");
     if (!f) {
-        fprintf(stderr, "Error: Cannot open VGM file '%s'\n", vgm_filename);
+        fprintf(stderr, "Error: Cannot open input file '%s'\n", in_filename);
         return 1;
     }
 
@@ -77,46 +78,86 @@ int main(int argc, char *argv[]) {
     long fsize = ftell(f);
     fseek(f, 0, SEEK_SET);
 
-    uint8_t *vgm_buf = (uint8_t *)malloc(fsize);
-    if (!vgm_buf) {
+    uint8_t *file_buf = (uint8_t *)malloc((size_t)fsize);
+    if (!file_buf) {
         fclose(f);
         fprintf(stderr, "Error: Out of memory reading %ld bytes\n", fsize);
         return 1;
     }
 
-    if (fread(vgm_buf, 1, fsize, f) != (size_t)fsize) {
-        free(vgm_buf);
+    if (fread(file_buf, 1, (size_t)fsize, f) != (size_t)fsize) {
+        free(file_buf);
         fclose(f);
-        fprintf(stderr, "Error: Failed to read VGM data\n");
+        fprintf(stderr, "Error: Failed to read input data\n");
         return 1;
     }
     fclose(f);
 
     uint32_t sample_rate = 44100;
-    MicroVGM player;
-    int err = micro_vgm_init(&player, vgm_buf, (uint32_t)fsize, sample_rate);
-    if (err != 0) {
-        fprintf(stderr, "Error: micro_vgm_init failed with code %d\n", err);
-        free(vgm_buf);
-        return 1;
+    int is_pgm = micro_pgm_is_pgm(file_buf, (uint32_t)fsize);
+
+    MicroVGM vgm_player;
+    MicroPGM *pgm_player = NULL;
+    uint32_t song_total_44k = 0;
+
+    if (is_pgm) {
+        pgm_player = micro_pgm_create();
+        if (!pgm_player) {
+            fprintf(stderr, "Error: micro_pgm_create failed\n");
+            free(file_buf);
+            return 1;
+        }
+        int err = micro_pgm_init(pgm_player, file_buf, (uint32_t)fsize, sample_rate);
+        if (err != 0) {
+            fprintf(stderr, "Error: micro_pgm_init failed with code %d\n", err);
+            micro_pgm_destroy(pgm_player);
+            free(file_buf);
+            return 1;
+        }
+        micro_pgm_set_loop(pgm_player, 0);
+        if (pcm_interp) micro_pgm_set_pcm_interpolation(pgm_player, 1);
+
+        MicroPGMInfo info;
+        micro_pgm_get_info(pgm_player, &info);
+        song_total_44k = info.total_samples;
+
+        printf("\n[PGM Header Info (6502 CPU)]\n");
+        printf("  PGM Version   : %u.%02x\n", (info.version >> 8) & 0xFF, info.version & 0xFF);
+        printf("  YM2612 Clock  : %u Hz (x%u)\n", info.ym2612_clock, info.opn2_count);
+        printf("  SN76489 Clock : %u Hz (x%u)\n", info.sn76489_clock, info.sn76489_count);
+        printf("  6502 Entry    : load=0x%04X init=0x%04X play=0x%04X\n",
+               info.load_addr, info.init_addr, info.play_addr);
+        printf("  Sections      : PRG=%u B, Data=%u B, PCM=%u B\n",
+               info.prg_size, info.data_size, info.pcm_size);
+        printf("  Frame Samples : %u (%.2f Hz)\n",
+               info.frame_samples, info.frame_samples ? 44100.0 / info.frame_samples : 0.0);
+        printf("  Total Samples : %u (%.2f seconds)\n",
+               info.total_samples, (double)info.total_samples / 44100.0);
+    } else {
+        int err = micro_vgm_init(&vgm_player, file_buf, (uint32_t)fsize, sample_rate);
+        if (err != 0) {
+            fprintf(stderr, "Error: micro_vgm_init failed with code %d\n", err);
+            free(file_buf);
+            return 1;
+        }
+        micro_vgm_set_loop(&vgm_player, 0);
+        if (pcm_interp) micro_vgm_set_pcm_interpolation(&vgm_player, 1);
+
+        MicroVGMInfo info;
+        micro_vgm_get_info(&vgm_player, &info);
+        song_total_44k = info.total_samples;
+
+        printf("\n[VGM Header Info]\n");
+        printf("  VGM Version   : %u.%02x\n", (info.version >> 8) & 0xFF, info.version & 0xFF);
+        printf("  YM2612 Clock  : %u Hz\n", info.ym2612_clock);
+        printf("  SN76489 Clock : %u Hz\n", info.sn76489_clock);
+        printf("  Data Offset   : 0x%X\n", info.data_offset);
+        printf("  Total Samples : %u (%.2f seconds)\n", info.total_samples, (double)info.total_samples / 44100.0);
+        printf("  Indexed Blocks: %u (PCM Bank: %u bytes)\n", vgm_player.num_data_blocks, vgm_player.total_bank_size);
     }
-    if (pcm_interp) {
-        micro_vgm_set_pcm_interpolation(&player, 1);
-    }
 
-    MicroVGMInfo info;
-    micro_vgm_get_info(&player, &info);
-
-    printf("\n[VGM Header Info]\n");
-    printf("  VGM Version   : %u.%02x\n", (info.version >> 8) & 0xFF, info.version & 0xFF);
-    printf("  YM2612 Clock  : %u Hz\n", info.ym2612_clock);
-    printf("  SN76489 Clock : %u Hz\n", info.sn76489_clock);
-    printf("  Data Offset   : 0x%X\n", info.data_offset);
-    printf("  Total Samples : %u (%.2f seconds)\n", info.total_samples, (double)info.total_samples / 44100.0);
-    printf("  Indexed Blocks: %u (PCM Bank: %u bytes)\n", player.num_data_blocks, player.total_bank_size);
-
-    uint32_t song_output_samples = (sample_rate == 44100) ? info.total_samples :
-        (uint32_t)(((uint64_t)info.total_samples * sample_rate) / 44100);
+    uint32_t song_output_samples = (sample_rate == 44100) ? song_total_44k :
+        (uint32_t)(((uint64_t)song_total_44k * sample_rate) / 44100);
     uint32_t total_render_samples;
     if (render_seconds == 0 || render_seconds * sample_rate > song_output_samples) {
         total_render_samples = song_output_samples;
@@ -130,7 +171,8 @@ int main(int argc, char *argv[]) {
     FILE *wav = fopen(wav_filename, "wb");
     if (!wav) {
         fprintf(stderr, "Error: Cannot open '%s' for writing\n", wav_filename);
-        free(vgm_buf);
+        if (pgm_player) micro_pgm_destroy(pgm_player);
+        free(file_buf);
         return 1;
     }
 
@@ -142,11 +184,13 @@ int main(int argc, char *argv[]) {
 
     clock_t start_time = clock();
 
-    while (samples_done < total_render_samples && !player.ended) {
+    while (samples_done < total_render_samples) {
         uint32_t to_render = total_render_samples - samples_done;
         if (to_render > CHUNK_SIZE) to_render = CHUNK_SIZE;
 
-        size_t rendered = micro_vgm_render_interleaved(&player, buffer, to_render);
+        size_t rendered = is_pgm
+            ? micro_pgm_render_interleaved(pgm_player, buffer, to_render)
+            : micro_vgm_render_interleaved(&vgm_player, buffer, to_render);
         if (rendered == 0) break;
 
         fwrite(buffer, sizeof(int16_t), rendered * 2, wav);
@@ -166,10 +210,23 @@ int main(int argc, char *argv[]) {
     printf("  Playback Speed   : %.1fx Realtime\n", speedup);
     printf("  Throughput       : %.0f samples/sec\n", (double)samples_done / (cpu_time > 0.0001 ? cpu_time : 0.0001));
 
+    if (is_pgm) {
+        MicroPGMPlaybackStatus st;
+        micro_pgm_get_playback_status(pgm_player, &st);
+        printf("  6502 CPU Ticks   : %u (total %llu cycles, avg %.0f cyc/tick, eff. %.3f MHz)\n",
+               st.tick_count,
+               (unsigned long long)st.total_cpu_cycles,
+               st.tick_count ? (double)st.total_cpu_cycles / st.tick_count : 0.0,
+               song_time > 0.0 ? (double)st.total_cpu_cycles / song_time / 1e6 : 0.0);
+        if (st.cpu_fault) {
+            printf("  WARNING: 6502 CPU FAULT at PC=0x%04X!\n", st.fault_pc);
+        }
+    }
+
     // Print runtime chip state snapshot
     printf("\n[Runtime Introspection Snapshot at sample %u]\n", samples_done);
-    MicroOPN2 *opn = micro_vgm_get_opn2(&player);
-    MicroSN76489 *sn = micro_vgm_get_sn76489(&player);
+    MicroOPN2 *opn = is_pgm ? micro_pgm_get_opn2(pgm_player) : micro_vgm_get_opn2(&vgm_player);
+    MicroSN76489 *sn = is_pgm ? micro_pgm_get_sn76489(pgm_player) : micro_vgm_get_sn76489(&vgm_player);
 
     for (int ch = 0; ch < 6; ch++) {
         MicroOPN2ChannelInfo ci;
@@ -177,14 +234,6 @@ int main(int argc, char *argv[]) {
         printf("  OPN2 Ch%d: Fnum=%4u, Blk=%u, Algo=%u, FB=%u, Pan=%s%s, Keys=0x%X\n",
                ch + 1, ci.fnum, ci.block, ci.algo, ci.feedback,
                ci.pan_left ? "L" : "-", ci.pan_right ? "R" : "-", ci.key_on_mask);
-
-        MicroOPN2OperatorInfo oi1, oi4;
-        micro_opn2_get_operator_info(opn, ch, 0, &oi1);
-        micro_opn2_get_operator_info(opn, ch, 3, &oi4);
-        printf("    Op1: State=%d, Atten=%4u, TL=%4u, AR=%2u, D1R=%2u, MUL=%2u\n",
-               oi1.eg_state, oi1.attenuation, oi1.tl, oi1.ar, oi1.d1r, oi1.mul);
-        printf("    Op4: State=%d, Atten=%4u, TL=%4u, AR=%2u, D1R=%2u, MUL=%2u\n",
-               oi4.eg_state, oi4.attenuation, oi4.tl, oi4.ar, oi4.d1r, oi4.mul);
     }
 
     uint8_t dac_en;
@@ -207,6 +256,7 @@ int main(int argc, char *argv[]) {
 
     printf("\nOutput saved to '%s' successfully!\n", wav_filename);
 
-    free(vgm_buf);
+    if (pgm_player) micro_pgm_destroy(pgm_player);
+    free(file_buf);
     return 0;
 }

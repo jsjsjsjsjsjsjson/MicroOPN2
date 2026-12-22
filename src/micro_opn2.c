@@ -549,14 +549,24 @@ void micro_opn2_write(MicroOPN2 *ctx, uint8_t port, uint8_t reg, uint8_t value) 
     }
 }
 
+// Optional EG sub-sampling divider (default 1 = bit-exact per-sample update;
+// MCUs can pass -DMICRO_OPN2_EG_DIV=3U to match YM2612's 3-cycle EG divider).
+#ifndef MICRO_OPN2_EG_DIV
+#define MICRO_OPN2_EG_DIV 1U
+#endif
+
 // Scale EG step to current sample rate
 #if MICRO_OPN_HAS_HW_MUL
 static inline uint32_t calc_eg_step(uint32_t base_step, uint32_t eg_step_fp, uint8_t eg_ticks) {
     (void)eg_ticks;
-    if (eg_step_fp == 65536U) {
-        return base_step;
-    }
-    return (uint32_t)(((uint64_t)base_step * eg_step_fp) >> 16);
+    uint32_t s = (eg_step_fp == 65536U) ? base_step : (uint32_t)(((uint64_t)base_step * eg_step_fp) >> 16);
+#if MICRO_OPN2_EG_DIV == 3U
+    return (s << 1) + s;
+#elif MICRO_OPN2_EG_DIV > 1U
+    return s * MICRO_OPN2_EG_DIV;
+#else
+    return s;
+#endif
 }
 #else
 static inline uint32_t calc_eg_step(uint32_t base_step, uint32_t eg_step_fp, uint8_t eg_ticks) {
@@ -577,13 +587,21 @@ static inline uint32_t calc_eg_step(uint32_t base_step, uint32_t eg_step_fp, uin
 
 // Advance operator envelope generator by one audio sample
 static inline void update_operator_eg(MicroOPN2 *ctx, MicroOPN2Channel *ch, MicroOPN2Operator *op, uint8_t eg_ticks) {
-    if (op->eg_state == MICRO_OPN2_EG_OFF) {
+    uint8_t st = op->eg_state;
+    if (st == MICRO_OPN2_EG_OFF) {
         op->env_level_fp = 1023U << 16;
         return;
     }
 #if !MICRO_OPN_HAS_HW_MUL
     if (eg_ticks == 0U) return;
 #endif
+
+    // Fast exit for stationary operators before computing kcode/ksr
+    if ((st == MICRO_OPN2_EG_DECAY   && op->d1r == 0) ||
+        (st == MICRO_OPN2_EG_SUSTAIN && op->d2r == 0) ||
+        (st == MICRO_OPN2_EG_ATTACK  && op->ar  == 0)) {
+        return;
+    }
 
     int op_idx = (int)(op - ch->op);
     int ch_idx = (int)(ch - ctx->ch);
@@ -593,7 +611,7 @@ static inline void update_operator_eg(MicroOPN2 *ctx, MicroOPN2Channel *ch, Micr
     uint8_t ksr = kcode >> (3 - op->ks);
 
     uint8_t rate = 0;
-    switch (op->eg_state) {
+    switch (st) {
         case MICRO_OPN2_EG_ATTACK:
             if (op->ar == 0) break;
             rate = (op->ar << 1) + ksr;
@@ -699,6 +717,17 @@ void micro_opn2_render_sample(MicroOPN2 *ctx, int16_t *out_left, int16_t *out_ri
     }
 #else
     const uint8_t eg_ticks = 1U;
+#if MICRO_OPN2_EG_DIV > 1U
+    uint8_t do_eg = 0U;
+    if (ctx->eg_timer_fp == 0U) {
+        do_eg = 1U;
+        ctx->eg_timer_fp = MICRO_OPN2_EG_DIV - 1U;
+    } else {
+        ctx->eg_timer_fp--;
+    }
+#else
+    const uint8_t do_eg = 1U;
+#endif
 #endif
 
     // Advance LFO (AM triangle wave 0..126, PM -8..+7)
@@ -735,15 +764,33 @@ void micro_opn2_render_sample(MicroOPN2 *ctx, int16_t *out_left, int16_t *out_ri
             continue;
         }
 
+        // Fast skip completely silent channels (all 4 ops OFF, no key held)
+        if (ch->key_mask == 0 &&
+            ch->op[0].eg_state == MICRO_OPN2_EG_OFF &&
+            ch->op[1].eg_state == MICRO_OPN2_EG_OFF &&
+            ch->op[2].eg_state == MICRO_OPN2_EG_OFF &&
+            ch->op[3].eg_state == MICRO_OPN2_EG_OFF) {
+            ch->mem_value = 0;
+            continue;
+        }
+
         uint32_t atten[4];
         int active = 0;
+        uint32_t am_val = (ctx->lfo_enabled && ch->ams) ? (uint32_t)(ctx->lfo_am >> (4 - ch->ams)) : 0U;
         for (int o = 0; o < 4; o++) {
+#if MICRO_OPN_HAS_HW_MUL && (MICRO_OPN2_EG_DIV > 1U)
+            if (do_eg) {
+                update_operator_eg(ctx, ch, &ch->op[o], eg_ticks);
+            }
+#else
+            (void)do_eg;
             update_operator_eg(ctx, ch, &ch->op[o], eg_ticks);
+#endif
             ch->op[o].phase = (ch->op[o].phase + ch->op[o].phase_step) & 0xFFFFF;
 
             uint32_t a = (ch->op[o].env_level_fp >> 16) + ch->op[o].tl_atten;
-            if (ch->op[o].am && ctx->lfo_enabled && ch->ams) {
-                a += (ctx->lfo_am >> (4 - ch->ams));
+            if (ch->op[o].am && am_val) {
+                a += am_val;
             }
             atten[o] = a;
             if (a < 832) active = 1;
@@ -760,14 +807,9 @@ void micro_opn2_render_sample(MicroOPN2 *ctx, int16_t *out_left, int16_t *out_ri
         }
 
         int32_t out1 = 0, out2 = 0, out3 = 0, out4 = 0;
-        int32_t c1 = 0, c2 = 0, m2 = 0, mem = 0;
+        int32_t mem = 0;
         int32_t carrier = 0;
-
-        if (ch->algo == 3) {
-            c2 = ch->mem_value;
-        } else {
-            m2 = ch->mem_value;
-        }
+        int32_t prev_mem = ch->mem_value;
 
         int32_t fb_mod = 0;
         if (ch->feedback > 0) {
@@ -783,48 +825,65 @@ void micro_opn2_render_sample(MicroOPN2 *ctx, int16_t *out_left, int16_t *out_ri
         ch->fb_prev[0] = (int16_t)out1;
         ch->op[0].out = (int16_t)out1;
 
-        if (ch->algo == 5) {
-            mem = c1 = c2 = out1;
-        } else if (ch->algo == 0 || ch->algo == 3 || ch->algo == 4 || ch->algo == 6) {
-            c1 = out1;
-        } else if (ch->algo == 1) {
-            mem = out1;
-        } else if (ch->algo == 2) {
-            c2 = out1;
-        } else if (ch->algo == 7) {
-            carrier += out1;
-        }
-
-        // Operator 3
-        if (atten[2] < 832) {
-            out3 = micro_opn2_calc_op(ch->op[2].phase + pm_offset, atten[2], m2);
+        // Dispatch Op3/Op2/Op4 via single switch(algo) instead of 4 chained if/else blocks
+        switch (ch->algo) {
+            case 0: // Op1 -> Op2 -> Op3 -> Op4
+                if (atten[2] < 832) out3 = micro_opn2_calc_op(ch->op[2].phase + pm_offset, atten[2], prev_mem);
+                if (atten[1] < 832) out2 = micro_opn2_calc_op(ch->op[1].phase + pm_offset, atten[1], out1);
+                if (atten[3] < 832) out4 = micro_opn2_calc_op(ch->op[3].phase + pm_offset, atten[3], out3);
+                mem = out2;
+                carrier = out4;
+                break;
+            case 1: // (Op1 + Op2) -> Op3 -> Op4
+                if (atten[2] < 832) out3 = micro_opn2_calc_op(ch->op[2].phase + pm_offset, atten[2], prev_mem);
+                if (atten[1] < 832) out2 = micro_opn2_calc_op(ch->op[1].phase + pm_offset, atten[1], 0);
+                if (atten[3] < 832) out4 = micro_opn2_calc_op(ch->op[3].phase + pm_offset, atten[3], out3);
+                mem = out1 + out2;
+                carrier = out4;
+                break;
+            case 2: // (Op1 + (Op2 -> Op3)) -> Op4
+                if (atten[2] < 832) out3 = micro_opn2_calc_op(ch->op[2].phase + pm_offset, atten[2], prev_mem);
+                if (atten[1] < 832) out2 = micro_opn2_calc_op(ch->op[1].phase + pm_offset, atten[1], 0);
+                if (atten[3] < 832) out4 = micro_opn2_calc_op(ch->op[3].phase + pm_offset, atten[3], out1 + out3);
+                mem = out2;
+                carrier = out4;
+                break;
+            case 3: // ((Op1 -> Op2) + Op3) -> Op4
+                if (atten[2] < 832) out3 = micro_opn2_calc_op(ch->op[2].phase + pm_offset, atten[2], 0);
+                if (atten[1] < 832) out2 = micro_opn2_calc_op(ch->op[1].phase + pm_offset, atten[1], out1);
+                if (atten[3] < 832) out4 = micro_opn2_calc_op(ch->op[3].phase + pm_offset, atten[3], prev_mem + out3);
+                mem = out2;
+                carrier = out4;
+                break;
+            case 4: // (Op1 -> Op2) + (Op3 -> Op4)
+                if (atten[2] < 832) out3 = micro_opn2_calc_op(ch->op[2].phase + pm_offset, atten[2], prev_mem);
+                if (atten[1] < 832) out2 = micro_opn2_calc_op(ch->op[1].phase + pm_offset, atten[1], out1);
+                if (atten[3] < 832) out4 = micro_opn2_calc_op(ch->op[3].phase + pm_offset, atten[3], out3);
+                carrier = out2 + out4;
+                break;
+            case 5: // Op1 -> (Op2 + Op3 + Op4)
+                if (atten[2] < 832) out3 = micro_opn2_calc_op(ch->op[2].phase + pm_offset, atten[2], prev_mem);
+                if (atten[1] < 832) out2 = micro_opn2_calc_op(ch->op[1].phase + pm_offset, atten[1], out1);
+                if (atten[3] < 832) out4 = micro_opn2_calc_op(ch->op[3].phase + pm_offset, atten[3], out1);
+                mem = out1;
+                carrier = out3 + out2 + out4;
+                break;
+            case 6: // (Op1 -> Op2) + Op3 + Op4
+                if (atten[2] < 832) out3 = micro_opn2_calc_op(ch->op[2].phase + pm_offset, atten[2], prev_mem);
+                if (atten[1] < 832) out2 = micro_opn2_calc_op(ch->op[1].phase + pm_offset, atten[1], out1);
+                if (atten[3] < 832) out4 = micro_opn2_calc_op(ch->op[3].phase + pm_offset, atten[3], 0);
+                carrier = out3 + out2 + out4;
+                break;
+            default: // 7: Op1 + Op2 + Op3 + Op4
+                if (atten[2] < 832) out3 = micro_opn2_calc_op(ch->op[2].phase + pm_offset, atten[2], prev_mem);
+                if (atten[1] < 832) out2 = micro_opn2_calc_op(ch->op[1].phase + pm_offset, atten[1], 0);
+                if (atten[3] < 832) out4 = micro_opn2_calc_op(ch->op[3].phase + pm_offset, atten[3], 0);
+                carrier = out1 + out3 + out2 + out4;
+                break;
         }
         ch->op[2].out = (int16_t)out3;
-
-        if (ch->algo == 0 || ch->algo == 1 || ch->algo == 2 || ch->algo == 3 || ch->algo == 4) {
-            c2 += out3;
-        } else {
-            carrier += out3;
-        }
-
-        // Operator 2
-        if (atten[1] < 832) {
-            out2 = micro_opn2_calc_op(ch->op[1].phase + pm_offset, atten[1], c1);
-        }
         ch->op[1].out = (int16_t)out2;
-
-        if (ch->algo == 0 || ch->algo == 1 || ch->algo == 2 || ch->algo == 3) {
-            mem += out2;
-        } else {
-            carrier += out2;
-        }
-
-        // Operator 4
-        if (atten[3] < 832) {
-            out4 = micro_opn2_calc_op(ch->op[3].phase + pm_offset, atten[3], c2);
-        }
         ch->op[3].out = (int16_t)out4;
-        carrier += out4;
 
         ch->mem_value = (int16_t)mem;
 

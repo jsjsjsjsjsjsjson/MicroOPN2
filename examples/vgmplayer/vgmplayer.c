@@ -22,6 +22,106 @@
 #include "rismol_3_5.h"
 #include "rismol_5_7.h"
 #include "micro_vgm.h"
+#include "micro_pgm.h"
+
+// Unified VGM / PGM (6502) player wrapper
+typedef struct {
+    int is_pgm;
+    MicroVGM vgm;
+    MicroPGM *pgm;
+    uint8_t loop_enabled;
+    uint8_t pcm_interp_enabled;
+    uint8_t ended;
+    uint32_t samples_rendered;
+    uint32_t total_samples;
+} PlayerWrap;
+
+static inline MicroOPN2 *pw_get_opn2_ex(PlayerWrap *pw, uint8_t idx) {
+    return pw->is_pgm ? micro_pgm_get_opn2_ex(pw->pgm, idx) : micro_vgm_get_opn2_ex(&pw->vgm, idx);
+}
+
+static inline MicroSN76489 *pw_get_sn_ex(PlayerWrap *pw, uint8_t idx) {
+    return pw->is_pgm ? micro_pgm_get_sn76489_ex(pw->pgm, idx) : micro_vgm_get_sn76489_ex(&pw->vgm, idx);
+}
+
+static inline void pw_get_info(const PlayerWrap *pw, MicroVGMInfo *out) {
+    memset(out, 0, sizeof(*out));
+    if (pw->is_pgm) {
+        MicroPGMInfo pi;
+        micro_pgm_get_info(pw->pgm, &pi);
+        out->version = pi.version;
+        out->sn76489_clock = pi.sn76489_clock;
+        out->ym2612_clock = pi.ym2612_clock;
+        out->total_samples = pi.total_samples;
+        out->loop_samples = pi.loop_samples;
+        out->rate_hz = pi.frame_samples ? (44100U / pi.frame_samples) : 60U;
+        out->data_size = pi.file_size;
+        out->opn2_count = pi.opn2_count;
+        out->sn76489_count = pi.sn76489_count;
+    } else {
+        micro_vgm_get_info(&pw->vgm, out);
+    }
+}
+
+static inline void pw_get_status(const PlayerWrap *pw, MicroVGMPlaybackStatus *out) {
+    memset(out, 0, sizeof(*out));
+    if (pw->is_pgm) {
+        MicroPGMPlaybackStatus ps;
+        micro_pgm_get_playback_status(pw->pgm, &ps);
+        out->current_sample = ps.current_sample;
+        out->total_samples = ps.total_samples;
+        out->loop_count = ps.loop_count;
+        out->is_ended = ps.is_ended;
+        out->dac_stream_active = ps.dac_stream_active;
+        out->dac_stream_freq = ps.dac_stream_freq;
+    } else {
+        micro_vgm_get_playback_status(&pw->vgm, out);
+    }
+}
+
+static inline void pw_sync(PlayerWrap *pw) {
+    if (pw->is_pgm) {
+        MicroPGMPlaybackStatus ps;
+        micro_pgm_get_playback_status(pw->pgm, &ps);
+        pw->ended = ps.is_ended;
+        pw->samples_rendered = ps.current_sample;
+    } else {
+        pw->ended = pw->vgm.ended;
+        pw->samples_rendered = pw->vgm.samples_rendered;
+    }
+}
+
+static inline void pw_restart(PlayerWrap *pw) {
+    if (pw->is_pgm) micro_pgm_restart(pw->pgm);
+    else micro_vgm_restart(&pw->vgm);
+    pw_sync(pw);
+}
+
+static inline void pw_set_loop(PlayerWrap *pw, uint8_t en) {
+    pw->loop_enabled = en ? 1 : 0;
+    if (pw->is_pgm) micro_pgm_set_loop(pw->pgm, pw->loop_enabled);
+    else micro_vgm_set_loop(&pw->vgm, pw->loop_enabled);
+}
+
+static inline void pw_set_interp(PlayerWrap *pw, uint8_t en) {
+    pw->pcm_interp_enabled = en ? 1 : 0;
+    if (pw->is_pgm) micro_pgm_set_pcm_interpolation(pw->pgm, pw->pcm_interp_enabled);
+    else micro_vgm_set_pcm_interpolation(&pw->vgm, pw->pcm_interp_enabled);
+}
+
+static inline int pw_render_sample(PlayerWrap *pw, int16_t *l, int16_t *r) {
+    int ok = pw->is_pgm ? micro_pgm_render_sample(pw->pgm, l, r)
+                        : micro_vgm_render_sample(&pw->vgm, l, r);
+    pw_sync(pw);
+    return ok;
+}
+
+static inline size_t pw_render(PlayerWrap *pw, int16_t *l, int16_t *r, size_t n) {
+    size_t done = pw->is_pgm ? micro_pgm_render(pw->pgm, l, r, n)
+                             : micro_vgm_render(&pw->vgm, l, r, n);
+    pw_sync(pw);
+    return done;
+}
 
 #define SINGLE_CANVAS_W    480
 #define SINGLE_CANVAS_H    272
@@ -192,7 +292,7 @@ static uint8_t  g_noise_hit_latch[2] = {0, 0};
 static uint8_t  g_noise_hit_vol[2]   = {15, 15};
 
 static void on_reg_write(void *user_data, uint8_t chip_id, uint8_t port, uint8_t reg, uint8_t val) {
-    MicroVGM *player = (MicroVGM *)user_data;
+    PlayerWrap *player = (PlayerWrap *)user_data;
 
     if ((chip_id == MICRO_VGM_CHIP_YM2612 || chip_id == MICRO_VGM_CHIP_YM2612_2) &&
         port == 0 && reg == 0x2A) {
@@ -804,9 +904,9 @@ static void get_track_title(const uint8_t *vgm_data, size_t vgm_size, const char
 
 // Grayscale UI renderer (480x272 single-chip / 768x320 dual-chip)
 
-static void draw_opn_tone_rows(MicroVGM *player, uint8_t chip_idx, bool active,
+static void draw_opn_tone_rows(PlayerWrap *player, uint8_t chip_idx, bool active,
                                int x, int start_y, int row_step) {
-    MicroOPN2 *opn = micro_vgm_get_opn2_ex(player, chip_idx);
+    MicroOPN2 *opn = pw_get_opn2_ex(player, chip_idx);
     uint8_t dac_en = 0;
     int16_t dac_sample = 0;
     if (active && opn) {
@@ -863,9 +963,9 @@ static void draw_opn_tone_rows(MicroVGM *player, uint8_t chip_idx, bool active,
     }
 }
 
-static void draw_psg_summary_line(MicroVGM *player, uint8_t chip_idx, bool active,
+static void draw_psg_summary_line(PlayerWrap *player, uint8_t chip_idx, bool active,
                                   int x, int y, const char *prefix) {
-    MicroSN76489 *sn = micro_vgm_get_sn76489_ex(player, chip_idx);
+    MicroSN76489 *sn = pw_get_sn_ex(player, chip_idx);
     if (!active || !sn) {
         char buf[40];
         snprintf(buf, sizeof(buf), "%s: -- inactive --", prefix);
@@ -892,13 +992,13 @@ static void draw_psg_summary_line(MicroVGM *player, uint8_t chip_idx, bool activ
     draw_text_35(x, y, psg_summary, GRAY(150));
 }
 
-static void render_chip_set_column(MicroVGM *player, const MicroVGMInfo *info,
+static void render_chip_set_column(PlayerWrap *player, const MicroVGMInfo *info,
                                    const MicroVGMPlaybackStatus *status,
                                    int col_x, int start_y, int row_h,
                                    uint8_t chip_idx, bool has_opn, bool has_sn,
                                    bool is_paused) {
-    MicroOPN2 *opn = has_opn ? micro_vgm_get_opn2_ex(player, chip_idx) : NULL;
-    MicroSN76489 *sn = has_sn ? micro_vgm_get_sn76489_ex(player, chip_idx) : NULL;
+    MicroOPN2 *opn = has_opn ? pw_get_opn2_ex(player, chip_idx) : NULL;
+    MicroSN76489 *sn = has_sn ? pw_get_sn_ex(player, chip_idx) : NULL;
     double ym_clk = (info->ym2612_clock > 0) ? (double)info->ym2612_clock : 7670454.0;
     double sn_clk = (info->sn76489_clock > 0) ? (double)info->sn76489_clock : 3579545.0;
 
@@ -1202,7 +1302,159 @@ static void draw_spectrum_or_scope_panel(int x, int y_title, int box_w, int box_
     }
 }
 
-static void render_gui_frame(MicroVGM *player, const char *track_title,
+static void fmt_bytes_short(uint32_t n, char *buf, size_t buflen) {
+    if (n >= 1024U * 1024U) {
+        snprintf(buf, buflen, "%.2fM", (double)n / (1024.0 * 1024.0));
+    } else if (n >= 10U * 1024U) {
+        snprintf(buf, buflen, "%uK", (unsigned)((n + 512U) / 1024U));
+    } else if (n >= 1024U) {
+        snprintf(buf, buflen, "%.1fK", (double)n / 1024.0);
+    } else {
+        snprintf(buf, buflen, "%uB", (unsigned)n);
+    }
+}
+
+static void draw_pgm_cpu_and_status_panels(const PlayerWrap *player, uint32_t sample_rate,
+                                           bool is_paused, int lx, int rx, int y_title, int y_rows) {
+    MicroPGMInfo pi;
+    MicroPGMPlaybackStatus ps;
+    micro_pgm_get_info(player->pgm, &pi);
+    micro_pgm_get_playback_status(player->pgm, &ps);
+
+    // Left Panel: 6502 CPU state
+    draw_text_57(lx, y_title, "6502 CPU", GRAY(255));
+    char line[64];
+
+    snprintf(line, sizeof(line), "PC:$%04X SP:$%02X", (unsigned)ps.cpu_pc, (unsigned)ps.cpu_sp);
+    draw_text_35(lx, y_rows + 0 * 8, line, GRAY(255));
+
+    snprintf(line, sizeof(line), "A:%02X X:%02X Y:%02X", (unsigned)ps.cpu_a, (unsigned)ps.cpu_x, (unsigned)ps.cpu_y);
+    draw_text_35(lx, y_rows + 1 * 8, line, GRAY(225));
+
+    char flags[9];
+    flags[0] = (ps.cpu_p & 0x80) ? 'N' : '.';
+    flags[1] = (ps.cpu_p & 0x40) ? 'V' : '.';
+    flags[2] = '-';
+    flags[3] = (ps.cpu_p & 0x10) ? 'B' : '.';
+    flags[4] = (ps.cpu_p & 0x08) ? 'D' : '.';
+    flags[5] = (ps.cpu_p & 0x04) ? 'I' : '.';
+    flags[6] = (ps.cpu_p & 0x02) ? 'Z' : '.';
+    flags[7] = (ps.cpu_p & 0x01) ? 'C' : '.';
+    flags[8] = '\0';
+    snprintf(line, sizeof(line), "P:%02X [%s]", (unsigned)ps.cpu_p, flags);
+    draw_text_35(lx, y_rows + 2 * 8, line, GRAY(185));
+
+    double elapsed_sec = (sample_rate > 0U && ps.current_sample > 0U)
+                             ? ((double)ps.current_sample / (double)sample_rate)
+                             : 0.0;
+    double eff_mhz = (elapsed_sec > 0.01) ? ((double)ps.total_cpu_cycles / elapsed_sec / 1e6) : 0.0;
+    snprintf(line, sizeof(line), "CYC/T:%u %.2fM", (unsigned)ps.last_play_cycles, eff_mhz);
+    draw_text_35(lx, y_rows + 3 * 8, line, GRAY(210));
+
+    if (ps.total_cpu_cycles >= 1000000ULL) {
+        snprintf(line, sizeof(line), "TOT:%.2fM CYC", (double)ps.total_cpu_cycles / 1e6);
+    } else if (ps.total_cpu_cycles >= 1000ULL) {
+        snprintf(line, sizeof(line), "TOT:%.1fK CYC", (double)ps.total_cpu_cycles / 1e3);
+    } else {
+        snprintf(line, sizeof(line), "TOT:%llu CYC", (unsigned long long)ps.total_cpu_cycles);
+    }
+    draw_text_35(lx, y_rows + 4 * 8, line, GRAY(160));
+
+    snprintf(line, sizeof(line), "TK:%u W:%u", (unsigned)ps.tick_count, (unsigned)ps.samples_to_wait);
+    draw_text_35(lx, y_rows + 5 * 8, line, GRAY(160));
+
+    if (pi.data_size > 0U) {
+        snprintf(line, sizeof(line), "BANK:%04X ($E000)", (unsigned)ps.data_bank);
+    } else {
+        snprintf(line, sizeof(line), "BANK:NONE (FLAT)");
+    }
+    draw_text_35(lx, y_rows + 6 * 8, line, GRAY(140));
+
+    uint32_t st_col = GRAY(220);
+    if (ps.cpu_fault) {
+        snprintf(line, sizeof(line), "FAULT @$%04X", (unsigned)ps.fault_pc);
+        st_col = GRAY(255);
+    } else if (ps.is_ended) {
+        snprintf(line, sizeof(line), "STAT:ENDED");
+        st_col = GRAY(130);
+    } else if (is_paused) {
+        snprintf(line, sizeof(line), "STAT:PAUSED");
+        st_col = GRAY(180);
+    } else if (ps.cpu_stopped) {
+        snprintf(line, sizeof(line), "STAT:HALTED");
+        st_col = GRAY(180);
+    } else {
+        snprintf(line, sizeof(line), "STAT:RUN FLT:OK");
+    }
+    draw_text_35(lx, y_rows + 7 * 8, line, st_col);
+
+    // Right Panel: PGM Program & Codec state
+    draw_text_57(rx, y_title, "PGM STATUS", GRAY(255));
+
+    snprintf(line, sizeof(line), "IN:%04X PL:%04X", (unsigned)pi.init_addr, (unsigned)pi.play_addr);
+    draw_text_35(rx, y_rows + 0 * 8, line, GRAY(255));
+
+    char prg_b[16], dat_b[16];
+    fmt_bytes_short(pi.prg_size, prg_b, sizeof(prg_b));
+    fmt_bytes_short(pi.data_size, dat_b, sizeof(dat_b));
+    snprintf(line, sizeof(line), "PRG:%s DAT:%s", prg_b, dat_b);
+    draw_text_35(rx, y_rows + 1 * 8, line, GRAY(210));
+
+    if (pi.pcm_size > 0U) {
+        char pc_b[16], pr_b[16];
+        fmt_bytes_short(pi.pcm_size, pc_b, sizeof(pc_b));
+        fmt_bytes_short(ps.pcm_raw_size, pr_b, sizeof(pr_b));
+        const char *tfm = (ps.pcm_transform == 3) ? "PBC" : ((ps.pcm_transform == 1) ? "D1" : ((ps.pcm_transform == 2) ? "ST" : "RAW"));
+        snprintf(line, sizeof(line), "PCM:%s/%s %s", pc_b, pr_b, tfm);
+    } else {
+        snprintf(line, sizeof(line), "PCM:NONE (MODE A)");
+    }
+    draw_text_35(rx, y_rows + 2 * 8, line, GRAY(195));
+
+    if (ps.huff_ready) {
+        snprintf(line, sizeof(line), "DTG:%uR %uS", (unsigned)ps.dt_rule_count, (unsigned)ps.dt_huff_syms);
+    } else if (pi.data_size > 0U) {
+        snprintf(line, sizeof(line), "MAP:BANKED E000");
+    } else {
+        snprintf(line, sizeof(line), "MAP:FLAT 1000-CF");
+    }
+    draw_text_35(rx, y_rows + 3 * 8, line, GRAY(185));
+
+    if (ps.huff_ready) {
+        if (ps.dac_stream_active) {
+            if (ps.dac_length >= 10000U) {
+                char ci_b[16], cl_b[16];
+                fmt_bytes_short(ps.dac_cur_idx, ci_b, sizeof(ci_b));
+                fmt_bytes_short(ps.dac_length, cl_b, sizeof(cl_b));
+                snprintf(line, sizeof(line), "STR:ON %s/%s", ci_b, cl_b);
+            } else {
+                snprintf(line, sizeof(line), "STR:ON %u/%u", (unsigned)ps.dac_cur_idx, (unsigned)ps.dac_length);
+            }
+            draw_text_35(rx, y_rows + 4 * 8, line, GRAY(235));
+        } else {
+            snprintf(line, sizeof(line), "STR:IDLE");
+            draw_text_35(rx, y_rows + 4 * 8, line, GRAY(125));
+        }
+        snprintf(line, sizeof(line), "DT:%u STK:%02u/32", (unsigned)ps.dac_dt_wait, (unsigned)ps.dac_dt_sp);
+        draw_text_35(rx, y_rows + 5 * 8, line, GRAY(165));
+    } else {
+        snprintf(line, sizeof(line), "VER:%u.%02X CH:PGM", (unsigned)((pi.version >> 8) & 0xFF), (unsigned)(pi.version & 0xFF));
+        draw_text_35(rx, y_rows + 4 * 8, line, GRAY(160));
+        char fsz_b[16];
+        fmt_bytes_short(pi.file_size, fsz_b, sizeof(fsz_b));
+        snprintf(line, sizeof(line), "FILE:%s", fsz_b);
+        draw_text_35(rx, y_rows + 5 * 8, line, GRAY(160));
+    }
+
+    snprintf(line, sizeof(line), "LOOP:%u (%s)", (unsigned)ps.loop_count, ps.loop_enabled ? "ON" : "OFF");
+    draw_text_35(rx, y_rows + 6 * 8, line, GRAY(150));
+
+    uint16_t fs = pi.frame_samples ? pi.frame_samples : 735U;
+    snprintf(line, sizeof(line), "FRM:%u %.2fHZ", (unsigned)fs, 44100.0 / (double)fs);
+    draw_text_35(rx, y_rows + 7 * 8, line, GRAY(140));
+}
+
+static void render_gui_frame(PlayerWrap *player, const char *track_title,
                              uint32_t sample_rate, int volume_pct,
                              bool is_paused) {
     for (int i = 0; i < g_canvas_w * g_canvas_h; i++) {
@@ -1210,12 +1462,12 @@ static void render_gui_frame(MicroVGM *player, const char *track_title,
     }
 
     MicroVGMInfo info;
-    micro_vgm_get_info(player, &info);
+    pw_get_info(player, &info);
     MicroVGMPlaybackStatus status;
-    micro_vgm_get_playback_status(player, &status);
+    pw_get_status(player, &status);
 
     // Header bar
-    draw_text_57(4, 4, "MicroOPN", GRAY(255));
+    draw_text_57(4, 4, player->is_pgm ? "MicroPGM" : "MicroOPN", GRAY(255));
 
     int title_max = g_is_multi_chip ? 36 : 16;
     char short_fn[48];
@@ -1282,26 +1534,29 @@ static void render_gui_frame(MicroVGM *player, const char *track_title,
         draw_psg_summary_line(player, 0, true, 268, 171, "PSG");
         draw_hline(264, 180, 214, GRAY(50));
 
-        draw_text_57(268, 183, "OPN2 LOG", GRAY(255));
-        int opn_count = g_log_opn_total < 8 ? g_log_opn_total : 8;
-        int o_idx = (g_log_opn_head - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
-        for (int i = 0; i < opn_count; i++) {
-            int ry = 194 + i * 8;
-            uint32_t col = (i == 0) ? GRAY(255) : (i < 3 ? GRAY(190) : GRAY(110));
-            draw_text_35(268, ry, g_log_opn[o_idx].desc, col);
-            o_idx = (o_idx - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
-        }
-
         draw_vline(371, 180, 78, GRAY(50));
+        if (player->is_pgm) {
+            draw_pgm_cpu_and_status_panels(player, sample_rate, is_paused, 268, 376, 183, 194);
+        } else {
+            draw_text_57(268, 183, "OPN2 LOG", GRAY(255));
+            int opn_count = g_log_opn_total < 8 ? g_log_opn_total : 8;
+            int o_idx = (g_log_opn_head - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            for (int i = 0; i < opn_count; i++) {
+                int ry = 194 + i * 8;
+                uint32_t col = (i == 0) ? GRAY(255) : (i < 3 ? GRAY(190) : GRAY(110));
+                draw_text_35(268, ry, g_log_opn[o_idx].desc, col);
+                o_idx = (o_idx - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            }
 
-        draw_text_57(376, 183, "SN76489 LOG", GRAY(255));
-        int sn_count = g_log_sn_total < 8 ? g_log_sn_total : 8;
-        int s_idx = (g_log_sn_head - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
-        for (int i = 0; i < sn_count; i++) {
-            int ry = 194 + i * 8;
-            uint32_t col = (i == 0) ? GRAY(255) : (i < 3 ? GRAY(190) : GRAY(110));
-            draw_text_35(376, ry, g_log_sn[s_idx].desc, col);
-            s_idx = (s_idx - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            draw_text_57(376, 183, "SN76489 LOG", GRAY(255));
+            int sn_count = g_log_sn_total < 8 ? g_log_sn_total : 8;
+            int s_idx = (g_log_sn_head - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            for (int i = 0; i < sn_count; i++) {
+                int ry = 194 + i * 8;
+                uint32_t col = (i == 0) ? GRAY(255) : (i < 3 ? GRAY(190) : GRAY(110));
+                draw_text_35(376, ry, g_log_sn[s_idx].desc, col);
+                s_idx = (s_idx - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            }
         }
 
         draw_hline(0, 258, g_canvas_w, GRAY(50));
@@ -1340,26 +1595,29 @@ static void render_gui_frame(MicroVGM *player, const char *track_title,
         draw_psg_summary_line(player, 1, has_sn2, 530, 216, "P2");
         draw_hline(524, 224, 242, GRAY(50));
 
-        draw_text_57(530, 227, "OPN2 LOG", GRAY(255));
-        int opn_count = g_log_opn_total < 8 ? g_log_opn_total : 8;
-        int o_idx = (g_log_opn_head - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
-        for (int i = 0; i < opn_count; i++) {
-            int ry = 238 + i * 8;
-            uint32_t col = (i == 0) ? GRAY(255) : (i < 3 ? GRAY(190) : GRAY(110));
-            draw_text_35(530, ry, g_log_opn[o_idx].desc, col);
-            o_idx = (o_idx - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
-        }
-
         draw_vline(646, 224, 80, GRAY(50));
+        if (player->is_pgm) {
+            draw_pgm_cpu_and_status_panels(player, sample_rate, is_paused, 530, 651, 227, 238);
+        } else {
+            draw_text_57(530, 227, "OPN2 LOG", GRAY(255));
+            int opn_count = g_log_opn_total < 8 ? g_log_opn_total : 8;
+            int o_idx = (g_log_opn_head - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            for (int i = 0; i < opn_count; i++) {
+                int ry = 238 + i * 8;
+                uint32_t col = (i == 0) ? GRAY(255) : (i < 3 ? GRAY(190) : GRAY(110));
+                draw_text_35(530, ry, g_log_opn[o_idx].desc, col);
+                o_idx = (o_idx - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            }
 
-        draw_text_57(651, 227, "SN76489 LOG", GRAY(255));
-        int sn_count = g_log_sn_total < 8 ? g_log_sn_total : 8;
-        int s_idx = (g_log_sn_head - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
-        for (int i = 0; i < sn_count; i++) {
-            int ry = 238 + i * 8;
-            uint32_t col = (i == 0) ? GRAY(255) : (i < 3 ? GRAY(190) : GRAY(110));
-            draw_text_35(651, ry, g_log_sn[s_idx].desc, col);
-            s_idx = (s_idx - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            draw_text_57(651, 227, "SN76489 LOG", GRAY(255));
+            int sn_count = g_log_sn_total < 8 ? g_log_sn_total : 8;
+            int s_idx = (g_log_sn_head - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            for (int i = 0; i < sn_count; i++) {
+                int ry = 238 + i * 8;
+                uint32_t col = (i == 0) ? GRAY(255) : (i < 3 ? GRAY(190) : GRAY(110));
+                draw_text_35(651, ry, g_log_sn[s_idx].desc, col);
+                s_idx = (s_idx - 1 + MAX_LOG_ENTRIES) % MAX_LOG_ENTRIES;
+            }
         }
 
         // Footer bar
@@ -1406,20 +1664,20 @@ static void save_bmp_snapshot(const char *filename) {
 }
 
 #if defined(HAVE_SDL2) && (HAVE_SDL2 == 1)
-static void player_seek_sample(MicroVGM *player, uint32_t target_sample) {
-    if (target_sample >= player->info.total_samples && !player->loop_enabled) {
+static void player_seek_sample(PlayerWrap *player, uint32_t target_sample) {
+    if (target_sample >= player->total_samples && !player->loop_enabled) {
         player->ended = 1;
         return;
     }
     if (target_sample < player->samples_rendered) {
-        micro_vgm_restart(player);
+        pw_restart(player);
     }
     int16_t dummy_l[1024];
     int16_t dummy_r[1024];
     while (player->samples_rendered < target_sample && !player->ended) {
         uint32_t diff = target_sample - player->samples_rendered;
         size_t n = diff > 1024 ? 1024 : diff;
-        size_t done = micro_vgm_render(player, dummy_l, dummy_r, n);
+        size_t done = pw_render(player, dummy_l, dummy_r, n);
         if (done == 0) break;
     }
 }
@@ -1427,16 +1685,18 @@ static void player_seek_sample(MicroVGM *player, uint32_t target_sample) {
 
 // Application entry point and playback loop
 
-static size_t render_audio_chunk_with_dac_capture(MicroVGM *player, int16_t *audio_buf, size_t frames) {
+static size_t render_audio_chunk_with_dac_capture(PlayerWrap *player, int16_t *audio_buf, size_t frames) {
     size_t rendered = 0;
+    MicroOPN2 *opn1 = pw_get_opn2_ex(player, 0);
+    MicroOPN2 *opn2 = pw_get_opn2_ex(player, 1);
     for (size_t i = 0; i < frames; i++) {
         int16_t l = 0, r = 0;
-        if (!micro_vgm_render_sample(player, &l, &r)) break;
+        if (!pw_render_sample(player, &l, &r)) break;
         audio_buf[i * 2 + 0] = l;
         audio_buf[i * 2 + 1] = r;
-        g_dac_ring[0][g_dac_ring_pos[0]] = player->opn2.dac_enabled ? player->opn2.dac_sample : 0;
+        g_dac_ring[0][g_dac_ring_pos[0]] = (opn1 && opn1->dac_enabled) ? opn1->dac_sample : 0;
         g_dac_ring_pos[0] = (g_dac_ring_pos[0] + 1) % FFT_POINTS;
-        g_dac_ring[1][g_dac_ring_pos[1]] = player->opn2_2.dac_enabled ? player->opn2_2.dac_sample : 0;
+        g_dac_ring[1][g_dac_ring_pos[1]] = (opn2 && opn2->dac_enabled) ? opn2->dac_sample : 0;
         g_dac_ring_pos[1] = (g_dac_ring_pos[1] + 1) % FFT_POINTS;
         rendered++;
     }
@@ -1476,7 +1736,7 @@ int main(int argc, char **argv) {
     }
 
     if (!filename) {
-        fprintf(stderr, "Usage: %s <file.vgm> [-r sample_rate] [-i/--interp] [--scale 1..4] [--scope] [--benchmark] [--snapshot out.bmp] [--snapshot-sec N]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <file.vgm|file.pgm> [-r sample_rate] [-i/--interp] [--scale 1..4] [--scope] [--benchmark] [--snapshot out.bmp] [--snapshot-sec N]\n", argv[0]);
         return 1;
     }
 
@@ -1509,25 +1769,50 @@ int main(int argc, char **argv) {
     }
     fclose(f);
 
-    MicroVGM player;
-    int err = micro_vgm_init(&player, vgm_data, (uint32_t)fsize, sample_rate);
-    if (err != 0) {
-        fprintf(stderr, "Error: Failed to parse VGM header (code: %d)\n", err);
-        free(vgm_data);
-        return 1;
+    PlayerWrap player;
+    memset(&player, 0, sizeof(player));
+    player.is_pgm = micro_pgm_is_pgm(vgm_data, (uint32_t)fsize);
+    player.loop_enabled = 1;
+    player.pcm_interp_enabled = pcm_interp ? 1 : 0;
+
+    if (player.is_pgm) {
+        player.pgm = micro_pgm_create();
+        int err = player.pgm ? micro_pgm_init(player.pgm, vgm_data, (uint32_t)fsize, sample_rate) : -1;
+        if (err != 0) {
+            fprintf(stderr, "Error: Failed to parse PGM header (code: %d)\n", err);
+            if (player.pgm) micro_pgm_destroy(player.pgm);
+            free(vgm_data);
+            return 1;
+        }
+        micro_pgm_set_reg_write_hook(player.pgm, on_reg_write, &player);
+        if (pcm_interp) micro_pgm_set_pcm_interpolation(player.pgm, 1);
+    } else {
+        int err = micro_vgm_init(&player.vgm, vgm_data, (uint32_t)fsize, sample_rate);
+        if (err != 0) {
+            fprintf(stderr, "Error: Failed to parse VGM header (code: %d)\n", err);
+            free(vgm_data);
+            return 1;
+        }
+        micro_vgm_set_reg_write_hook(&player.vgm, on_reg_write, &player);
+        if (pcm_interp) micro_vgm_set_pcm_interpolation(&player.vgm, 1);
     }
-    micro_vgm_set_reg_write_hook(&player, on_reg_write, &player);
-    if (pcm_interp) micro_vgm_set_pcm_interpolation(&player, 1);
 
     // Select canvas dimensions based on single- or dual-chip layout
     MicroVGMInfo init_info;
-    micro_vgm_get_info(&player, &init_info);
+    pw_get_info(&player, &init_info);
+    player.total_samples = init_info.total_samples;
+    pw_sync(&player);
     g_is_multi_chip = (init_info.opn2_count > 1 || init_info.sn76489_count > 1);
     g_canvas_w = g_is_multi_chip ? MULTI_CANVAS_W : SINGLE_CANVAS_W;
     g_canvas_h = g_is_multi_chip ? MULTI_CANVAS_H : SINGLE_CANVAS_H;
 
     char track_title[256];
-    get_track_title(vgm_data, (size_t)fsize, filename, track_title, sizeof(track_title));
+    if (player.is_pgm) {
+        const char *slash = strrchr(filename, '/');
+        snprintf(track_title, sizeof(track_title), "%s", slash ? slash + 1 : filename);
+    } else {
+        get_track_title(vgm_data, (size_t)fsize, filename, track_title, sizeof(track_title));
+    }
 
     struct sigaction sa;
     sa.sa_handler = sig_handler;
@@ -1600,11 +1885,16 @@ int main(int argc, char **argv) {
         audio_dev = SDL_OpenAudioDevice(NULL, 0, &desired, &obtained, 0);
         if (audio_dev > 0) {
             sample_rate = obtained.freq;
-            micro_vgm_init(&player, vgm_data, (uint32_t)fsize, sample_rate);
-            micro_vgm_set_reg_write_hook(&player, on_reg_write, &player);
-            if (pcm_interp) {
-                micro_vgm_set_pcm_interpolation(&player, 1);
+            if (player.is_pgm) {
+                micro_pgm_init(player.pgm, vgm_data, (uint32_t)fsize, sample_rate);
+                micro_pgm_set_reg_write_hook(player.pgm, on_reg_write, &player);
+                if (pcm_interp) micro_pgm_set_pcm_interpolation(player.pgm, 1);
+            } else {
+                micro_vgm_init(&player.vgm, vgm_data, (uint32_t)fsize, sample_rate);
+                micro_vgm_set_reg_write_hook(&player.vgm, on_reg_write, &player);
+                if (pcm_interp) micro_vgm_set_pcm_interpolation(&player.vgm, 1);
             }
+            pw_sync(&player);
             SDL_PauseAudioDevice(audio_dev, 0);
         }
     }
@@ -1640,13 +1930,13 @@ int main(int argc, char **argv) {
                         is_paused = !is_paused;
                         if (audio_dev > 0) SDL_PauseAudioDevice(audio_dev, is_paused ? 1 : 0);
                     } else if (key == SDLK_r) {
-                        micro_vgm_restart(&player);
+                        pw_restart(&player);
                         if (audio_dev > 0) SDL_ClearQueuedAudio(audio_dev);
                     } else if (key == SDLK_l) {
-                        micro_vgm_set_loop(&player, !player.loop_enabled);
+                        pw_set_loop(&player, !player.loop_enabled);
                     } else if (key == SDLK_i) {
                         pcm_interp = !pcm_interp;
-                        micro_vgm_set_pcm_interpolation(&player, pcm_interp ? 1 : 0);
+                        pw_set_interp(&player, pcm_interp ? 1 : 0);
                     } else if (key == SDLK_v) {
                         g_vis_mode = !g_vis_mode;
                     } else if (key == SDLK_m) {
@@ -1699,15 +1989,15 @@ int main(int argc, char **argv) {
                             is_paused = !is_paused;
                             if (audio_dev > 0) SDL_PauseAudioDevice(audio_dev, is_paused ? 1 : 0);
                         } else if (lx >= loop_x && lx <= loop_x + 34) {
-                            micro_vgm_set_loop(&player, !player.loop_enabled);
+                            pw_set_loop(&player, !player.loop_enabled);
                         } else if (lx >= intp_x && lx <= intp_x + 34) {
                             pcm_interp = !pcm_interp;
-                            micro_vgm_set_pcm_interpolation(&player, pcm_interp ? 1 : 0);
+                            pw_set_interp(&player, pcm_interp ? 1 : 0);
                         } else if (ly >= 15 && ly <= 18) {
                             float p = (float)lx / (float)g_canvas_w;
                             if (p < 0.0f) p = 0.0f;
                             if (p > 1.0f) p = 1.0f;
-                            uint32_t target = (uint32_t)(p * (float)player.info.total_samples);
+                            uint32_t target = (uint32_t)(p * (float)player.total_samples);
                             player_seek_sample(&player, target);
                             if (audio_dev > 0) SDL_ClearQueuedAudio(audio_dev);
                         }
@@ -1800,6 +2090,7 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    if (player.pgm) micro_pgm_destroy(player.pgm);
     free(vgm_data);
     return 0;
 }
